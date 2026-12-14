@@ -47,6 +47,9 @@ cd ~/raspberrypi && git pull && sudo systemctl restart gps-foto
     venv/bin/python foto-versand-mail.py
     venv/bin/python foto-versand-storagebox.py
 
+## Überprüfen, ob Dienst gps-foto am Rasperry läuft
+systemctl status gps-foto
+
 
 
 ## GPS-Skript starten
@@ -63,7 +66,8 @@ sudo shutdown now
 echo "ls gps-fotos/*" | sftp -P 23 u692247@u692247.your-storagebox.de
 # Aufnahme-Einstellungen aus der Web-App (foto-versand-storagebox.py)
 In der SmartMowAI-Web-App unter *Einstellungen → GPS-Kamera* werden Modus (nach Zeit, nach Strecke oder beides),
-Intervall (z. B. 10/30/60/120 s), Abstand (z. B. 5/10/25/50/100 m) eingestellt und die Aufnahme pausiert.
+Intervall (z. B. 10/30/60/120 s), Abstand (z. B. 5/10/25/50/100 m) und Bildgröße
+(groß 1920×1080, mittel 1280×720, klein 960×540, jeweils Qualität 70) eingestellt und die Aufnahme pausiert.
 
 - Die Web-App legt die Einstellung als `gps-config/gps-config.json` auf der Storage Box ab.
 - Das Skript holt sie bei jedem Upload ab, spätestens alle 2 Minuten (`EXCHANGE_INTERVAL`), und übernimmt sie ohne Neustart.

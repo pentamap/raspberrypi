@@ -8,6 +8,7 @@ import json
 import socket
 import subprocess
 import shutil
+import threading
 from datetime import datetime, timedelta, timezone
 
 try:
@@ -50,9 +51,11 @@ CAMERA_META_FILE = os.path.join(RAM_DIR, "gps-foto-kamera-meta.json")
 
 # Kamera Einstellungen
 CAMERA_ENABLED = True
-IMAGE_WIDTH = 1920        # kleiner = weniger Datenverbrauch (z. B. 1280 x 720)
-IMAGE_HEIGHT = 1080
-IMAGE_QUALITY = 80        # JPEG-Qualität 1-100
+# Startwerte – die Web-App (Einstellungen → GPS-Kamera → Bildgröße) überschreibt sie:
+# groß = 1920 x 1080, mittel = 1280 x 720, klein = 960 x 540 (jeweils Qualität 70)
+IMAGE_WIDTH = 1280        # kleiner = weniger Datenverbrauch
+IMAGE_HEIGHT = 720
+IMAGE_QUALITY = 70        # JPEG-Qualität 1-100
 
 # Bildwinkel der Kamera in Grad (horizontal, vertikal, bezogen auf den ganzen Sensor).
 # None = automatisch anhand des erkannten Sensors (siehe SENSOR_FOV). Für die HQ-Kamera
@@ -89,6 +92,11 @@ DISTANCE_M = 25           # Meter zwischen zwei Aufnahmen (bei "distance"/"both"
 MIN_PAUSE = 10            # Mindestabstand in Sekunden bei Auslösung nach Strecke
 MIN_SPEED_FOR_DISTANCE_KMH = 2.0  # darunter keine Auslösung nach Strecke (GPS-Springen im Stand)
 EXCHANGE_INTERVAL = 120   # spätestens alle x Sekunden: wartende Uploads, Einstellung holen, Status senden
+# Der Upload läuft im Hintergrund, die Kamera wartet nicht darauf. Was während eines Uploads neu
+# aufgenommen wird, geht beim nächsten Upload in einer gemeinsamen Verbindung mit.
+# UPLOAD_MIN_INTERVAL = Pause in Sekunden nach jedem Upload, bevor der nächste beginnt:
+# 0 = sofort nach jeder Aufnahme senden, z. B. 60 = etwa einmal pro Minute alles Gesammelte
+UPLOAD_MIN_INTERVAL = 60
 config_version = None     # Version der aktiven Einstellung aus der Web-App (None = Startwerte oben)
 
 # Namen der Modi in den JSON-Dateien
@@ -587,6 +595,7 @@ def apply_config(path):
     """Übernimmt eine Einstellungsdatei aus der Web-App. Gibt True zurück, wenn sich etwas geändert hat.
     Ungültige Werte werden ignoriert, die bisherige Einstellung bleibt dann aktiv."""
     global CAPTURE_ACTIVE, SEND_MODE, INTERVAL, DISTANCE_M, MIN_PAUSE, MIN_SPEED_FOR_DISTANCE_KMH, config_version
+    global IMAGE_WIDTH, IMAGE_HEIGHT, IMAGE_QUALITY
 
     try:
         with open(path, encoding="utf-8") as f:
@@ -599,18 +608,26 @@ def apply_config(path):
         min_speed = float(cfg.get("min_geschwindigkeit_kmh", MIN_SPEED_FOR_DISTANCE_KMH))
         version = int(cfg["version"])
         active = cfg.get("aktiv", True) is not False
+        # Bildgröße: fehlt sie (ältere Web-App), bleibt die bisherige
+        width = int(cfg.get("bild_breite", IMAGE_WIDTH))
+        height = int(cfg.get("bild_hoehe", IMAGE_HEIGHT))
+        quality = int(cfg.get("bild_qualitaet", IMAGE_QUALITY))
         if not (5 <= interval <= 3600 and 1 <= distance <= 10000 and 0 <= pause <= 3600 and min_speed >= 0):
             raise ValueError("Wert außerhalb des erlaubten Bereichs")
+        if not (320 <= width <= 4608 and 240 <= height <= 2592 and 1 <= quality <= 100):
+            raise ValueError("Bildgröße außerhalb des erlaubten Bereichs")
     except Exception as e:
         print("Einstellung aus der Web-App ungültig, bleibe bei der bisherigen:", e)
         return False
 
-    new = (active, mode, interval, distance, pause, min_speed, version)
-    old = (CAPTURE_ACTIVE, SEND_MODE, INTERVAL, DISTANCE_M, MIN_PAUSE, MIN_SPEED_FOR_DISTANCE_KMH, config_version)
+    new = (active, mode, interval, distance, pause, min_speed, width, height, quality, version)
+    old = (CAPTURE_ACTIVE, SEND_MODE, INTERVAL, DISTANCE_M, MIN_PAUSE, MIN_SPEED_FOR_DISTANCE_KMH,
+           IMAGE_WIDTH, IMAGE_HEIGHT, IMAGE_QUALITY, config_version)
     if new == old:
         return False
-    CAPTURE_ACTIVE, SEND_MODE, INTERVAL, DISTANCE_M, MIN_PAUSE, MIN_SPEED_FOR_DISTANCE_KMH, config_version = new
-    print(f"Einstellung Version {version} übernommen: {mode_text()}")
+    (CAPTURE_ACTIVE, SEND_MODE, INTERVAL, DISTANCE_M, MIN_PAUSE, MIN_SPEED_FOR_DISTANCE_KMH,
+     IMAGE_WIDTH, IMAGE_HEIGHT, IMAGE_QUALITY, config_version) = new
+    print(f"Einstellung Version {version} übernommen: {mode_text()}, Bild {IMAGE_WIDTH}x{IMAGE_HEIGHT} Q{IMAGE_QUALITY}")
     return True
 
 
@@ -641,6 +658,9 @@ def write_status_file():
         "abstand_m": DISTANCE_M,
         "min_pause_s": MIN_PAUSE,
         "min_geschwindigkeit_kmh": MIN_SPEED_FOR_DISTANCE_KMH,
+        "bild_breite": IMAGE_WIDTH,
+        "bild_hoehe": IMAGE_HEIGHT,
+        "bild_qualitaet": IMAGE_QUALITY,
         "gps_fix": fix,
         "satelliten": satellites if fix else None,
         "genauigkeit_m": acc if fix else None,
@@ -668,33 +688,35 @@ def upload_pending():
     """Eine SFTP-Sitzung für alles: wartende Fotos hochladen (danach lokal löschen), Status ablegen,
     Einstellung aus der Web-App holen und übernehmen.
     Gibt die Anzahl der noch wartenden Datensätze zurück."""
-    global last_exchange, last_upload_at, pending_after_upload
-    last_exchange = time.time()
+    global last_upload_at, pending_after_upload
 
     batch = [f"-mkdir {REMOTE_DIR}", f"-mkdir {REMOTE_CONFIG_DIR}"]
     uploaded = []   # (lokaler Pfad, ist JSON)
-    if os.path.isdir(QUEUE_DIR):
-        for day in sorted(os.listdir(QUEUE_DIR)):
-            day_dir = os.path.join(QUEUE_DIR, day)
-            if not os.path.isdir(day_dir):
-                continue
+    # Sperre: nicht gleichzeitig mit einer laufenden Aufnahme die Warteschlange durchsuchen
+    # (sonst könnte z. B. der gerade angelegte, noch leere Tagesordner gelöscht werden)
+    with queue_lock:
+        if os.path.isdir(QUEUE_DIR):
+            for day in sorted(os.listdir(QUEUE_DIR)):
+                day_dir = os.path.join(QUEUE_DIR, day)
+                if not os.path.isdir(day_dir):
+                    continue
 
-            json_files = sorted(f for f in os.listdir(day_dir) if is_record_json(f))
-            if not json_files:
-                try:
-                    os.rmdir(day_dir)
-                except OSError:
-                    pass
-                continue
+                json_files = sorted(f for f in os.listdir(day_dir) if is_record_json(f))
+                if not json_files:
+                    try:
+                        os.rmdir(day_dir)
+                    except OSError:
+                        pass
+                    continue
 
-            batch.append(f"-mkdir {REMOTE_DIR}/{day}")
-            # Bild zuerst, JSON danach: die WebApp sieht einen Datensatz erst, wenn er komplett ist
-            for j in json_files:
-                for name in (j[:-5] + ".jpg", j):
-                    local = os.path.join(day_dir, name)
-                    if os.path.exists(local):
-                        batch.append(f'put "{local}" "{REMOTE_DIR}/{day}/{name}"')
-                        uploaded.append((local, name.endswith(".json")))
+                batch.append(f"-mkdir {REMOTE_DIR}/{day}")
+                # Bild zuerst, JSON danach: die WebApp sieht einen Datensatz erst, wenn er komplett ist
+                for j in json_files:
+                    for name in (j[:-5] + ".jpg", j):
+                        local = os.path.join(day_dir, name)
+                        if os.path.exists(local):
+                            batch.append(f'put "{local}" "{REMOTE_DIR}/{day}/{name}"')
+                            uploaded.append((local, name.endswith(".json")))
 
     # Status und Einstellung: Fehler hier ("-") sollen den Foto-Upload nicht abbrechen
     try:
@@ -738,7 +760,7 @@ def upload_pending():
     if os.path.exists(download):
         if apply_config(download):
             os.replace(download, LOCAL_CONFIG_FILE)
-            last_exchange = 0   # gleich nochmal melden, damit die Web-App die neue Version sieht
+            upload_wakeup.set()   # gleich nochmal melden, damit die Web-App die neue Version sieht
         else:
             os.remove(download)
 
@@ -756,6 +778,23 @@ def count_pending():
     return total
 
 
+def uploader():
+    """Läuft im Hintergrund: lädt hoch, sobald eine Aufnahme fertig ist (upload_wakeup),
+    spätestens aber alle EXCHANGE_INTERVAL Sekunden (Status melden, Einstellung holen)."""
+    while True:
+        upload_wakeup.wait(timeout=EXCHANGE_INTERVAL)
+        upload_wakeup.clear()
+        try:
+            upload_pending()
+        except Exception as e:
+            print("Upload Fehler:", e)
+        if UPLOAD_MIN_INTERVAL > 0:
+            time.sleep(UPLOAD_MIN_INTERVAL)
+
+
+queue_lock = threading.Lock()        # Aufnahme und Upload greifen auf dieselbe Warteschlange zu
+upload_wakeup = threading.Event()    # wird gesetzt, wenn etwas hochzuladen ist
+
 print("GPS-Foto-Tracker (Storage Box) gestartet ...")
 
 started_at = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -763,7 +802,6 @@ record_no = 0
 last_record = 0
 last_record_at = None
 last_upload_at = None
-last_exchange = 0
 pending_after_upload = 0
 
 try:
@@ -786,11 +824,14 @@ try:
             print("Hinweis: piexif fehlt, Fotos bekommen keine GPS-EXIF-Daten "
                   "(installieren mit: venv/bin/pip install piexif)")
 
-    # Reste vom letzten Lauf aufräumen und hochladen, Einstellung holen, Status melden
+    # Reste vom letzten Lauf aufräumen, dann den Upload im Hintergrund starten: er lädt sie
+    # gleich hoch, holt die Einstellung und meldet den Status – danach regelmäßig, auch ohne GPS-Fix
     cleanup_queue()
-    pending = upload_pending()
+    pending = count_pending()
     if pending:
         print(f"{pending} Datensatz/-sätze warten noch auf Upload.")
+    threading.Thread(target=uploader, name="upload", daemon=True).start()
+    upload_wakeup.set()
 
     gps = serial.Serial(GPS_PORT, BAUDRATE, timeout=2)
 
@@ -862,11 +903,6 @@ try:
 
         now = time.time()
 
-        # Regelmäßig: wartende Uploads erneut versuchen (z. B. nach Funkloch),
-        # neue Einstellung aus der Web-App holen, Status melden – auch im Stand und ohne GPS-Fix
-        if now - last_exchange >= EXCHANGE_INTERVAL:
-            upload_pending()
-
         # Noch kein GPS-Fix: höchstens alle 10 Sekunden eine Meldung ausgeben
         if latitude is None:
             if now - last_wait_msg >= 10:
@@ -907,13 +943,13 @@ try:
             print("Neue Position:")
             print(f"{latitude:.5f}, {longitude:.5f}  Genauigkeit: {accuracy_text}  ({trigger_text})")
 
+            # Pause/Intervall ab dem Auslösen zählen, nicht ab dem Ende der Aufnahme
+            last_record = now
             record_no += 1
-            create_record(trigger_text, record_no, moved)
-            pending = upload_pending()
-            if pending:
-                print(f"{pending} Datensatz/-sätze warten auf Upload (keine Verbindung?).")
+            with queue_lock:
+                create_record(trigger_text, record_no, moved)
+            upload_wakeup.set()   # Upload läuft im Hintergrund, die nächste Aufnahme wartet nicht darauf
 
-            last_record = time.time()
             last_record_at = local_now()[0].isoformat(timespec="seconds")
             last_sent_lat = latitude
             last_sent_lon = longitude
