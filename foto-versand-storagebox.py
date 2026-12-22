@@ -72,6 +72,12 @@ SHUTTER_GAIN_TARGET = 2.0 # erst ab dieser Verstärkung wird die Verschlusszeit 
 CROP_ENABLED = True
 CROP_WIDTH = 0.5
 
+# Schärfe (nur Kameras mit Autofokus, z. B. Camera Module 3): feste Entfernung in Metern.
+# Im fahrenden Auto zuverlässiger als der Autofokus (keine Verzögerung, kein Pumpen bei Vibration,
+# stellt nicht auf die Scheibe scharf). Bei 6 m ist beim Camera Module 3 etwa alles von 3 m bis
+# unendlich scharf. None = Autofokus.
+FOCUS_DISTANCE_M = 6
+
 # Bildwinkel der Kamera in Grad (horizontal, vertikal, bezogen auf den ganzen Sensor).
 # None = automatisch anhand des erkannten Sensors (siehe SENSOR_FOV). Für die HQ-Kamera
 # oder eigene Objektive hier die Werte des Objektivs eintragen.
@@ -263,6 +269,11 @@ def detect_camera_sensor():
     return None, None
 
 
+def camera_has_autofocus():
+    """Camera Module 3 (imx708 in allen Varianten) hat Autofokus, die älteren Module nicht."""
+    return bool(camera_sensor and camera_sensor.startswith("imx708"))
+
+
 def crop_roi(width, height):
     """Bildausschnitt rechts unten als (x, y, Breite, Höhe), Anteile 0-1 des ganzen Sensors.
     Das Seitenverhältnis passt zur Bildgröße, damit nichts verzerrt wird. None = ganzes Bild."""
@@ -377,11 +388,15 @@ def capture_image(path):
         "-o", path,
     ]
     roi = crop_roi(IMAGE_WIDTH, IMAGE_HEIGHT)
-    if roi:
-        roi_text = ",".join(str(v) for v in roi)
+    roi_text = ",".join(str(v) for v in roi) if roi else None
+    if roi_text:
         args += ["--roi", roi_text]
-        if camera_sensor and camera_sensor.startswith("imx708"):
-            # Autofokus und Belichtungsmessung auf den Ausschnitt statt auf die Bildmitte
+    if camera_has_autofocus():
+        if FOCUS_DISTANCE_M:
+            # Feste Schärfe: Objektivposition in Dioptrien (1 / Entfernung in m)
+            args += ["--autofocus-mode", "manual", "--lens-position", f"{1 / FOCUS_DISTANCE_M:.3f}"]
+        elif roi_text:
+            # Autofokus auf den Ausschnitt statt auf die Bildmitte
             args += ["--autofocus-window", roi_text]
 
     for with_meta in ([True, False] if metadata_supported else [False]):
@@ -914,6 +929,8 @@ try:
         elif CROP_ENABLED:
             print("Hinweis: Sensorgröße unbekannt, Ausschnitt nicht möglich – nehme das ganze Bild auf")
         print(f"Verschlusszeit: 1/{round(1e6 / SHUTTER_MAX_US)} bis 1/{round(1e6 / SHUTTER_MIN_US)} s")
+        if camera_has_autofocus():
+            print(f"Schärfe: fest auf {FOCUS_DISTANCE_M} m" if FOCUS_DISTANCE_M else "Schärfe: Autofokus")
         if piexif is None:
             print("Hinweis: piexif fehlt, Fotos bekommen keine GPS-EXIF-Daten "
                   "(installieren mit: venv/bin/pip install piexif)")
