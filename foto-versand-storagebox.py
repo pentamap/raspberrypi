@@ -5,6 +5,7 @@ import time
 import os
 import math
 import json
+import re
 import socket
 import subprocess
 import shutil
@@ -56,6 +57,20 @@ CAMERA_ENABLED = True
 IMAGE_WIDTH = 1280        # kleiner = weniger Datenverbrauch
 IMAGE_HEIGHT = 720
 IMAGE_QUALITY = 70        # JPEG-Qualität 1-100
+
+# Verschlusszeit: kurz, damit die Fotos bei Fahrt nicht verwischen (50 km/h bei 1/1000 s = 1,4 cm).
+# Das Skript wählt sie innerhalb dieser Grenzen anhand der Helligkeit des letzten Fotos, den Rest
+# gleicht die Kamera über die Verstärkung (ISO) aus. Hell: 1/2000 s, dunkler: bis 1/1000 s.
+SHUTTER_MIN_US = 500      # 1/2000 s
+SHUTTER_MAX_US = 1000     # 1/1000 s
+SHUTTER_GAIN_TARGET = 2.0 # erst ab dieser Verstärkung wird die Verschlusszeit verlängert (mind. MAX/MIN)
+
+# Bildausschnitt: nur der rechte untere Teil des Sensors (Straßenrand) wird aufgenommen.
+# Die Kamera schneidet direkt auf dem Sensor zu: volle Auflösung im Ausschnitt, kleinere Dateien.
+# CROP_WIDTH = Anteil der Sensorbreite, rechts angelegt (0.5 = rechte Hälfte). Die Höhe ergibt sich
+# aus dem Seitenverhältnis der Bildgröße, der Ausschnitt liegt unten. False = ganzes Bild.
+CROP_ENABLED = True
+CROP_WIDTH = 0.5
 
 # Bildwinkel der Kamera in Grad (horizontal, vertikal, bezogen auf den ganzen Sensor).
 # None = automatisch anhand des erkannten Sensors (siehe SENSOR_FOV). Für die HQ-Kamera
@@ -125,7 +140,9 @@ CLOCK_MAX_DIFF_S = 5
 GPS_CLOCK_MAX_AGE_S = 600   # GPS-Zeit nur verwenden, wenn die letzte RMC-Meldung nicht älter ist
 last_fix_time = None # time.time() des letzten gültigen GGA-Satzes
 camera_sensor = None # z. B. "imx708", wird beim Start ermittelt
+sensor_size = None   # (Breite, Höhe) des Sensors in Pixeln, z. B. (4608, 2592)
 metadata_supported = True  # wird False, falls rpicam-still --metadata nicht kennt
+next_shutter_us = SHUTTER_MIN_US  # Verschlusszeit für das nächste Foto
 
 FIX_QUALITY_NAMES = {
     1: "GPS", 2: "DGPS", 3: "PPS", 4: "RTK fix", 5: "RTK float",
@@ -225,43 +242,91 @@ def camera_command():
 
 
 def detect_camera_sensor():
-    """Liest den Sensornamen der ersten Kamera aus, z. B. "imx708_wide"."""
+    """Liest Sensorname und volle Auflösung der ersten Kamera aus,
+    z. B. ("imx708_wide", (4608, 2592)). Zeile: "0 : imx708 [4608x2592 10-bit RGGB] (...)"."""
     cmd = camera_command()
     if cmd is None:
-        return None
+        return None, None
     try:
         r = subprocess.run([cmd, "--list-cameras"], capture_output=True, text=True, timeout=15)
         for line in (r.stdout + r.stderr).splitlines():
             parts = line.split(":", 1)
             if len(parts) == 2 and parts[0].strip() == "0":
-                return parts[1].split()[0]
+                name = parts[1].split()[0]
+                size = None
+                m = re.search(r"\[(\d+)x(\d+)", parts[1])
+                if m:
+                    size = (int(m.group(1)), int(m.group(2)))
+                return name, size
     except Exception:
         pass
-    return None
+    return None, None
+
+
+def crop_roi(width, height):
+    """Bildausschnitt rechts unten als (x, y, Breite, Höhe), Anteile 0-1 des ganzen Sensors.
+    Das Seitenverhältnis passt zur Bildgröße, damit nichts verzerrt wird. None = ganzes Bild."""
+    if not CROP_ENABLED or not sensor_size:
+        return None
+    sw, sh = sensor_size
+    w = min(max(CROP_WIDTH, 0.05), 1.0)
+    h = w * sw * height / (sh * width)
+    if h > 1.0:          # Bild hochkant/schmaler als der Ausschnitt: Breite verkleinern
+        w, h = w / h, 1.0
+    return (round(1 - w, 4), round(1 - h, 4), round(w, 4), round(h, 4))
 
 
 def field_of_view(width, height):
-    """Tatsächlicher Bildwinkel (h, v, diagonal) in Grad für das gespeicherte Bildformat.
-    rpicam schneidet den Sensor auf das Seitenverhältnis des Bildes zu."""
+    """Tatsächlicher Bildwinkel für das gespeicherte Bild (mit Ausschnitt). Gibt in Grad zurück:
+    (horizontal, vertikal, diagonal, Bildmitte rechts der Kameraachse, Bildmitte unter der Kameraachse)."""
     if CAMERA_HFOV_DEG and CAMERA_VFOV_DEG:
         h_deg, v_deg = CAMERA_HFOV_DEG, CAMERA_VFOV_DEG
     elif camera_sensor in SENSOR_FOV:
         h_deg, v_deg = SENSOR_FOV[camera_sensor]
     else:
-        return None, None, None
+        return None, None, None, None, None
 
     th = math.tan(math.radians(h_deg) / 2)
     tv = math.tan(math.radians(v_deg) / 2)
-    ratio = width / height
-    if ratio >= th / tv:
-        tv = th / ratio      # Bild breiter als Sensor: oben/unten wird abgeschnitten
+    roi = crop_roi(width, height)
+    if roi:
+        x0, y0, w, h = roi
     else:
-        th = tv * ratio      # Bild schmaler als Sensor: links/rechts wird abgeschnitten
+        # rpicam schneidet den Sensor mittig auf das Seitenverhältnis des Bildes zu
+        ratio = width / height
+        w = h = 1.0
+        if ratio >= th / tv:
+            h = th / ratio / tv  # Bild breiter als Sensor: oben/unten wird abgeschnitten
+        else:
+            w = tv * ratio / th  # Bild schmaler als Sensor: links/rechts wird abgeschnitten
+        x0, y0 = (1 - w) / 2, (1 - h) / 2
 
-    def deg(t):
-        return round(math.degrees(2 * math.atan(t)), 1)
+    # Ränder des Ausschnitts als Tangens des Winkels zur Kameraachse (rechts/unten positiv)
+    x1, x2 = (2 * x0 - 1) * th, (2 * (x0 + w) - 1) * th
+    y1, y2 = (2 * y0 - 1) * tv, (2 * (y0 + h) - 1) * tv
+    a = math.degrees
+    h_fov = a(math.atan(x2) - math.atan(x1))
+    v_fov = a(math.atan(y2) - math.atan(y1))
+    # Diagonale: Winkel zwischen den Blickrichtungen zweier gegenüberliegender Ecken
+    dot = x1 * x2 + y1 * y2 + 1
+    d_fov = a(math.acos(dot / (math.sqrt(x1 * x1 + y1 * y1 + 1) * math.sqrt(x2 * x2 + y2 * y2 + 1))))
+    centre_h = a((math.atan(x1) + math.atan(x2)) / 2)
+    centre_v = a((math.atan(y1) + math.atan(y2)) / 2)
+    return round(h_fov, 1), round(v_fov, 1), round(d_fov, 1), round(centre_h, 1), round(centre_v, 1)
 
-    return deg(th), deg(tv), deg(math.hypot(th, tv))
+
+def update_shutter(meta):
+    """Verschlusszeit für das nächste Foto aus der Helligkeit des letzten bestimmen.
+    Belichtung x Verstärkung ist ein Maß für das nötige Licht. Die Verschlusszeit wird so gewählt,
+    dass die Verstärkung bei etwa SHUTTER_GAIN_TARGET liegt, begrenzt auf MIN..MAX."""
+    global next_shutter_us
+    if not meta:
+        return
+    exposure_us = meta.get("ExposureTime")
+    gain = meta.get("AnalogueGain")
+    if exposure_us and gain:
+        wanted = exposure_us * gain / SHUTTER_GAIN_TARGET
+        next_shutter_us = int(min(max(wanted, SHUTTER_MIN_US), SHUTTER_MAX_US))
 
 
 def jpeg_dimensions(path):
@@ -308,8 +373,16 @@ def capture_image(path):
         "--width", str(IMAGE_WIDTH),
         "--height", str(IMAGE_HEIGHT),
         "-q", str(IMAGE_QUALITY),
+        "--shutter", str(next_shutter_us),   # feste Verschlusszeit, Verstärkung regelt die Kamera
         "-o", path,
     ]
+    roi = crop_roi(IMAGE_WIDTH, IMAGE_HEIGHT)
+    if roi:
+        roi_text = ",".join(str(v) for v in roi)
+        args += ["--roi", roi_text]
+        if camera_sensor and camera_sensor.startswith("imx708"):
+            # Autofokus und Belichtungsmessung auf den Ausschnitt statt auf die Bildmitte
+            args += ["--autofocus-window", roi_text]
 
     for with_meta in ([True, False] if metadata_supported else [False]):
         run_args = args + (["--metadata", meta_file, "--metadata-format", "json"] if with_meta else [])
@@ -334,6 +407,7 @@ def capture_image(path):
             except Exception:
                 pass
             os.remove(meta_file)
+        update_shutter(meta)
         return True, meta
 
     return False, None
@@ -522,13 +596,22 @@ def create_record(trigger_text, record_no, moved_m):
     image_file = os.path.join(day_dir, base + ".jpg")
     json_file = os.path.join(day_dir, base + ".json")
 
+    shutter_us = next_shutter_us   # vor der Aufnahme merken, capture_image passt sie danach an
+    roi = crop_roi(IMAGE_WIDTH, IMAGE_HEIGHT)
     has_image, cam_meta = capture_image(image_file)
     acc, acc_source = accuracy_value(accuracy_m, hdop)
+
+    # Bildwinkel und Lage der Bildmitte (beim Ausschnitt rechts unten nicht auf der Kameraachse)
+    if has_image:
+        fov_h, fov_v, fov_d, centre_h, centre_v = field_of_view(IMAGE_WIDTH, IMAGE_HEIGHT)
+    else:
+        fov_h = fov_v = fov_d = centre_h = centre_v = None
 
     # Kurs nur bei Bewegung sinnvoll, im Stand springt er zufällig herum
     moving = speed_kmh is not None and speed_kmh >= MIN_SPEED_FOR_COURSE_KMH
     course = round(course_deg, 1) if moving and course_deg is not None else None
-    view_dir = round((course + CAMERA_MOUNT_OFFSET_DEG) % 360, 1) if course is not None else None
+    view_dir = (round((course + CAMERA_MOUNT_OFFSET_DEG + (centre_h or 0)) % 360, 1)
+                if course is not None else None)
 
     img_w = img_h = img_bytes = None
     exif_gps = False
@@ -537,7 +620,6 @@ def create_record(trigger_text, record_no, moved_m):
         img_w, img_h = jpeg_dimensions(image_file)
         img_w, img_h = img_w or IMAGE_WIDTH, img_h or IMAGE_HEIGHT
         img_bytes = os.path.getsize(image_file)   # nach dem EXIF-Schreiben messen
-    fov_h, fov_v, fov_d = field_of_view(img_w, img_h) if has_image else (None, None, None)
 
     data = {
         "zeit": now_local.isoformat(timespec="seconds"),
@@ -576,6 +658,11 @@ def create_record(trigger_text, record_no, moved_m):
         "bildwinkel_horizontal_grad": fov_h,
         "bildwinkel_vertikal_grad": fov_v,
         "bildwinkel_diagonal_grad": fov_d,
+        "bildmitte_rechts_grad": centre_h,      # Winkel der Bildmitte rechts der Kameraachse
+        "bildmitte_unten_grad": centre_v,       # Winkel der Bildmitte unter der Kameraachse
+        "ausschnitt": ({"x": roi[0], "y": roi[1], "breite": roi[2], "hoehe": roi[3]}
+                       if has_image and roi else None),   # Anteile des ganzen Sensors
+        "verschlusszeit_vorgabe_s": round(shutter_us / 1e6, 6) if has_image else None,
         **camera_settings(cam_meta),
         "geraet": socket.gethostname(),
         "cpu_temperatur_c": cpu_temperature(),
@@ -816,10 +903,17 @@ try:
     print(f"Ziel: {STORAGEBOX_USER}@{STORAGEBOX_HOST}:{REMOTE_DIR}/")
 
     if CAMERA_ENABLED:
-        camera_sensor = detect_camera_sensor()
+        camera_sensor, sensor_size = detect_camera_sensor()
         fov = field_of_view(IMAGE_WIDTH, IMAGE_HEIGHT)
         print(f"Kamera: {camera_sensor or 'nicht erkannt'}, Bildwinkel: "
               + (f"{fov[0]}° x {fov[1]}°" if fov[0] else "unbekannt (CAMERA_HFOV_DEG/VFOV_DEG setzen)"))
+        roi = crop_roi(IMAGE_WIDTH, IMAGE_HEIGHT)
+        if roi:
+            print(f"Ausschnitt rechts unten: {roi[2] * 100:.0f} % x {roi[3] * 100:.0f} % des Sensors"
+                  + (f", Bildmitte {fov[3]}° rechts / {fov[4]}° unter der Kameraachse" if fov[3] is not None else ""))
+        elif CROP_ENABLED:
+            print("Hinweis: Sensorgröße unbekannt, Ausschnitt nicht möglich – nehme das ganze Bild auf")
+        print(f"Verschlusszeit: 1/{round(1e6 / SHUTTER_MAX_US)} bis 1/{round(1e6 / SHUTTER_MIN_US)} s")
         if piexif is None:
             print("Hinweis: piexif fehlt, Fotos bekommen keine GPS-EXIF-Daten "
                   "(installieren mit: venv/bin/pip install piexif)")
