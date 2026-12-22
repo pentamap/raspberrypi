@@ -50,7 +50,10 @@ cd ~/raspberrypi && git pull && sudo systemctl restart gps-foto
 ## Überprüfen, ob Dienst gps-foto am Rasperry läuft
 systemctl status gps-foto
 
+## Überprüfen der Spannungversorgung
+vcgencmd get_throttled
 
+throttled=0x0 > Alles gut
 
 ## GPS-Skript starten
 cd rasperrypi

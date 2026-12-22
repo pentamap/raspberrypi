@@ -76,7 +76,9 @@ CROP_WIDTH = 0.5
 # Im fahrenden Auto zuverlässiger als der Autofokus (keine Verzögerung, kein Pumpen bei Vibration,
 # stellt nicht auf die Scheibe scharf). Bei 6 m ist beim Camera Module 3 etwa alles von 3 m bis
 # unendlich scharf. None = Autofokus.
-FOCUS_DISTANCE_M = 6
+# Achtung: Bei der eingebauten Kamera war das Bild mit fester Schärfe völlig unscharf
+# (--lens-position passt dort nicht), deshalb vorerst Autofokus.
+FOCUS_DISTANCE_M = None
 
 # Bildwinkel der Kamera in Grad (horizontal, vertikal, bezogen auf den ganzen Sensor).
 # None = automatisch anhand des erkannten Sensors (siehe SENSOR_FOV). Für die HQ-Kamera
@@ -395,9 +397,12 @@ def capture_image(path):
         if FOCUS_DISTANCE_M:
             # Feste Schärfe: Objektivposition in Dioptrien (1 / Entfernung in m)
             args += ["--autofocus-mode", "manual", "--lens-position", f"{1 / FOCUS_DISTANCE_M:.3f}"]
-        elif roi_text:
-            # Autofokus auf den Ausschnitt statt auf die Bildmitte
-            args += ["--autofocus-window", roi_text]
+        else:
+            # Vor jeder Aufnahme einmal vollständig scharfstellen
+            args += ["--autofocus-on-capture"]
+            if roi_text:
+                # Autofokus auf den Ausschnitt statt auf die Bildmitte
+                args += ["--autofocus-window", roi_text]
 
     for with_meta in ([True, False] if metadata_supported else [False]):
         run_args = args + (["--metadata", meta_file, "--metadata-format", "json"] if with_meta else [])
